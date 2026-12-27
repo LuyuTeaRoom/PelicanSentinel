@@ -1,6 +1,12 @@
 import Foundation
 import Darwin
 
+public struct CodexModelChoice: Sendable {
+    public let id: String
+    public let reasoningOptions: [String]
+    public let defaultReasoning: String?
+}
+
 /// Executes a fresh Codex CLI session for each benchmark attempt.
 ///
 /// Codex is an agent runtime, rather than the Responses API. The execution
@@ -12,9 +18,39 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
     private let versionLock = NSLock()
     private var cachedCLIVersion: String?
 
-    public init(executableURL: URL, timeout: TimeInterval = 120) {
+    public init(executableURL: URL, timeout: TimeInterval = 600) {
         self.executableURL = executableURL
         self.timeout = timeout
+    }
+
+    /// Reads the catalog of the same CLI used for generation.
+    public func listedGPTModels() async throws -> [String] {
+        try await modelChoices().map(\.id)
+    }
+
+    public func modelChoices() async throws -> [CodexModelChoice] {
+        struct Catalog: Decodable {
+            struct Entry: Decodable {
+                let slug: String
+                let visibility: String
+                struct Level: Decodable { let effort: String }
+                let supported_reasoning_levels: [Level]?
+                let default_reasoning_level: String?
+            }
+            let models: [Entry]
+        }
+        let output = try await run(executableURL: executableURL, arguments: ["debug", "models"], timeout: min(timeout, 12))
+        guard output.status == 0 else {
+            throw ProviderFailure(type: "codex_model_catalog", message: "Could not load the Codex model list.")
+        }
+        let catalog = try JSONDecoder().decode(Catalog.self, from: Data(output.standardOutput.utf8))
+        var seen = Set<String>()
+        return catalog.models.compactMap { entry in
+            guard entry.visibility == "list", entry.slug.hasPrefix("gpt-"), seen.insert(entry.slug).inserted else { return nil }
+            let supported = entry.supported_reasoning_levels?.map(\.effort) ?? []
+            let options = ProviderID.codex.descriptor.reasoningOptions.filter(supported.contains)
+            return CodexModelChoice(id: entry.slug, reasoningOptions: options, defaultReasoning: entry.default_reasoning_level)
+        }
     }
 
     public func executionProfile(for request: GenerationRequest) async -> String? {
@@ -68,10 +104,12 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
         }
         defer { try? FileManager.default.removeItem(at: sandboxDirectory) }
 
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Waiting for a single Codex SVG response")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let arguments = codexArguments(for: request, sandboxDirectory: sandboxDirectory)
         let output: ProcessOutput
         do {
-            output = try await run(executableURL: executableURL, arguments: arguments, timeout: timeout)
+            output = try await run(executableURL: executableURL, arguments: arguments, timeout: timeout, logURL: request.codexEventLogURL)
         } catch let failure as ProviderFailure {
             throw ProviderFailure(
                 type: failure.type,
@@ -92,7 +130,7 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
             throw ProviderFailure(
                 type: "codex_exit_\(output.status)",
                 message: "Codex CLI did not complete this generation (exit code \(output.status)).",
-                rawResponse: output.standardOutput.isEmpty ? redactedCLIError(output.standardError) : output.standardOutput,
+                rawResponse: output.standardOutput.isEmpty ? nil : output.standardOutput,
                 executionProfile: profile
             )
         }
@@ -124,7 +162,8 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
         }
 
         var expected = 0
-        var finalText: String?
+        var sawHostNotice = false
+        var messageTexts: [String] = []
         var usage: TokenUsage?
         let decoder = JSONDecoder()
 
@@ -142,6 +181,9 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
                     throw ProviderFailure(type: "codex_event_rejected", message: "The Codex CLI start event violates the one-turn contract.")
                 }
                 expected = 1
+            case (1, "item.completed") where !sawHostNotice && event.item?.isHostDisabledNotice == true && event.usage == nil:
+                // CLI 0.180 reports our disabled JS host as a startup warning.
+                sawHostNotice = true
             case (1, "turn.started"):
                 guard event.item == nil, event.usage == nil else {
                     throw ProviderFailure(type: "codex_event_rejected", message: "The Codex CLI turn event violates the one-turn contract.")
@@ -153,36 +195,45 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
                       event.usage == nil else {
                     throw ProviderFailure(type: "codex_activity_rejected", message: "The Codex CLI used a tool, failed, or emitted unknown activity in the first turn.")
                 }
-                finalText = text
-                expected = 3
-            case (3, "turn.completed"):
-                guard event.item == nil, let reportedUsage = event.usage else {
+                messageTexts.append(text)
+            case (2, "turn.completed"):
+                guard !messageTexts.isEmpty, event.item == nil, let reportedUsage = event.usage else {
                     throw ProviderFailure(type: "codex_event_rejected", message: "The Codex CLI did not provide a verifiable completion event.")
                 }
                 usage = reportedUsage.tokenUsage
-                expected = 4
+                expected = 3
             default:
                 throw ProviderFailure(type: "codex_activity_rejected", message: "The Codex CLI used a tool, emitted multiple turns, or produced unknown activity.")
             }
         }
 
-        guard expected == 4, let finalText, let usage else {
+        guard expected == 3, !messageTexts.isEmpty, let usage else {
             throw ProviderFailure(type: "codex_event_rejected", message: "The Codex CLI did not complete the single first response.")
         }
-        return ParsedCodexResponse(content: finalText, usage: usage)
+        return ParsedCodexResponse(content: messageTexts.joined(separator: "\n"), usage: usage)
+    }
+
+    private func modernToolFlags(_ version: String) -> [String] {
+        guard version.hasPrefix("codex-cli "), let number = version.split(separator: " ").dropFirst().first else { return [] }
+        let parts = number.split(separator: ".")
+        guard parts.count >= 2, let major = Int(parts[0]), let minor = Int(parts[1]) else { return [] }
+        if major > 0 || minor >= 180 { return ["--disable", "code_mode_host", "--no-subagents"] }
+        if minor >= 166 { return ["--disable", "code_mode_host"] }
+        return []
     }
 
     private func executionProfile(for request: GenerationRequest, cliVersion: String) -> String {
-        "codex-cli;fresh-session;ephemeral;isolated-best-effort;user-config=ignored;execpolicy-rules=ignored;hooks=disabled;plugins=disabled;apps=disabled;memories=disabled;multi-agent=disabled;shell-tool=disabled;unified-exec=disabled;browser-use=disabled;computer-use=disabled;image-generation=disabled;host-skill-discovery=skipped;project-doc-max-bytes=0;sandbox=read-only;reasoning=\(request.reasoning);jsonl=whitelist;output-limit=unavailable;cli-version=\(cliVersion)"
+        "codex-cli;fresh-session;ephemeral;isolated-best-effort;user-config=ignored;execpolicy-rules=ignored;hooks=disabled;plugins=disabled;apps=disabled;memories=disabled;multi-agent=disabled;shell-tool=disabled;unified-exec=disabled;browser-use=disabled;computer-use=disabled;image-generation=disabled;host-skill-discovery=skipped;project-doc-max-bytes=0;sandbox=read-only;reasoning=\(request.reasoning);jsonl=whitelist;tool-policy=direct-svg-v1;code-mode-host=\(modernToolFlags(cliVersion).isEmpty ? "legacy" : "disabled");timeout=\(Int(timeout));output-limit=unavailable;cli-version=\(cliVersion)"
     }
 
     private func codexArguments(for request: GenerationRequest, sandboxDirectory: URL) -> [String] {
-        [
-            "exec", "--strict-config", "--ignore-user-config", "--ignore-rules",
+        let flags = modernToolFlags(versionLock.withLock { cachedCLIVersion ?? "unknown" })
+        return ["exec", "--strict-config", "--ignore-user-config", "--ignore-rules"] + flags + [
             "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
             "--disable", "memories", "--disable", "multi_agent", "--disable", "shell_tool",
             "--disable", "unified_exec", "--disable", "browser_use", "--disable", "computer_use",
             "--disable", "image_generation", "--enable", "skip_host_skill_discovery",
+            "-c", "developer_instructions=\"This is a single-response drawing benchmark. Do not call any tool, including functions.exec, or use files or code execution. Respond directly with only the complete SVG markup.\"",
             "-c", "project_doc_max_bytes=0", "-c", "suppress_unstable_features_warning=true",
             "-c", "model_reasoning_effort=\(tomlQuoted(request.reasoning))",
             "--model", request.model, "--sandbox", "read-only", "--ephemeral",
@@ -202,7 +253,7 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
         return directory
     }
 
-    private func run(executableURL: URL, arguments: [String], timeout: TimeInterval) async throws -> ProcessOutput {
+    private func run(executableURL: URL, arguments: [String], timeout: TimeInterval, logURL: URL? = nil) async throws -> ProcessOutput {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
@@ -215,107 +266,80 @@ public final class CodexProvider: ModelProvider, @unchecked Sendable {
         ].joined(separator: ":")
         environment["PATH"] = [preferredPath, environment["PATH"]].compactMap { $0 }.joined(separator: ":")
         process.environment = environment
-        let termination = ProcessTermination()
-
-        return try await withTaskCancellationHandler(operation: {
-            try Task.checkCancellation()
-            do {
-                let result = try await withThrowingTaskGroup(of: ProcessOutput.self) { group in
-                    group.addTask { try await Self.capture(process, termination: termination) }
-                    group.addTask {
-                        try await Task.sleep(nanoseconds: UInt64(max(timeout, 0.1) * 1_000_000_000))
-                        guard termination.requestTimeout() else { throw CancellationError() }
-                        Self.stop(process)
-                        throw Self.timeoutFailure()
-                    }
-                    defer { group.cancelAll() }
-                    guard let result = try await group.next() else {
-                        throw ProviderFailure(type: "codex_launch_failed", message: "Could not launch the Codex CLI.")
-                    }
-                    return result
-                }
-                switch termination.state {
-                case .timedOut:
-                    throw Self.timeoutFailure()
-                case .cancelled:
-                    throw CancellationError()
-                case .pending, .completed:
-                    break
-                }
+        let pipe = Pipe()
+        // Read the available bytes ourselves. A descendant holding the write end must
+        // never keep us waiting for EOF after the CLI has exited.
+        let input = pipe.fileHandleForReading
+        let fd = input.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
+            throw ProviderFailure(type: "codex_launch_failed", message: "Could not prepare the Codex CLI output pipe.")
+        }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe.fileHandleForWriting
+        process.standardError = FileHandle.nullDevice // CLI diagnostics may include credentials.
+        let generating = arguments.first == "exec"
+        var capture = CodexCapture(isGeneration: generating, logURL: logURL)
+        try Task.checkCancellation()
+        do { try process.run() } catch {
+            throw ProviderFailure(type: "codex_launch_failed", message: "Could not launch the Codex CLI.")
+        }
+        try? pipe.fileHandleForWriting.close()
+        let start = ContinuousClock.now
+        let awakeStart = SuspendingClock.now
+        let deadline = start.advanced(by: .seconds(max(timeout, 0.1)))
+        var stoppedAfterCompletion = false
+        do {
+            while true {
                 try Task.checkCancellation()
-                return result
-            } catch {
-                switch termination.state {
-                case .timedOut:
-                    throw Self.timeoutFailure()
-                case .cancelled:
-                    throw CancellationError()
-                case .pending, .completed:
-                    throw error
+                let exited = !process.isRunning
+                try capture.drain(fd, final: exited)
+                if exited { break }
+                let now = ContinuousClock.now
+                if capture.sawTool || capture.finishedAt.map({ now >= $0.advanced(by: .seconds(1)) }) == true || now >= deadline {
+                    stoppedAfterCompletion = capture.finishedAt != nil && !capture.sawTool
+                    await Self.stop(process)
+                    try capture.drain(fd, final: true)
+                    try Task.checkCancellation()
+                    if capture.sawTool || stoppedAfterCompletion { break }
+                    let slept = start.duration(to: now) - awakeStart.duration(to: .now) > .seconds(1)
+                    let detail = capture.text.isEmpty ? "No events received." : "Partial events retained."
+                    throw ProviderFailure(type: slept ? "codex_timeout_sleep" : "codex_timeout",
+                        message: "Codex CLI timed out. " + (slept ? "System sleep was detected. " : "") + detail,
+                        rawResponse: capture.nonemptyText)
                 }
+                try await Task.sleep(for: .milliseconds(50))
             }
-        }, onCancel: {
-            if termination.requestCancellation() {
-                Self.stop(process)
+        } catch {
+            await Self.stop(process)
+            if error is CancellationError {
+                try? capture.drain(fd, final: true)
+                throw ProviderFailure(type: "cancelled", message: "Codex generation was cancelled.",
+                                      rawResponse: capture.nonemptyText, status: .cancelled)
             }
-        })
+            throw error
+        }
+        if capture.sawTool {
+            throw ProviderFailure(type: "codex_activity_rejected", message: "The Codex CLI attempted to use a tool.",
+                                  rawResponse: capture.nonemptyText)
+        }
+        // A successful turn is still subject to the full one-turn parser, including
+        // any extra activity seen while the CLI was shutting down.
+        return ProcessOutput(status: stoppedAfterCompletion ? 0 : process.terminationStatus,
+                             standardOutput: capture.text)
     }
 
-    private static func capture(_ process: Process, termination: ProcessTermination) async throws -> ProcessOutput {
-        let standardOutput = Pipe()
-        let standardError = Pipe()
-        let outputCollector = DataCollector()
-        let errorCollector = DataCollector()
-        standardOutput.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil } else { outputCollector.append(data) }
-        }
-        standardError.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil } else { errorCollector.append(data) }
-        }
-        process.standardOutput = standardOutput
-        process.standardError = standardError
-
-        return try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { completedProcess in
-                standardOutput.fileHandleForReading.readabilityHandler = nil
-                standardError.fileHandleForReading.readabilityHandler = nil
-                outputCollector.append(standardOutput.fileHandleForReading.readDataToEndOfFile())
-                errorCollector.append(standardError.fileHandleForReading.readDataToEndOfFile())
-                termination.complete()
-                continuation.resume(returning: ProcessOutput(
-                    status: completedProcess.terminationStatus,
-                    standardOutput: outputCollector.string,
-                    standardError: errorCollector.string
-                ))
-            }
-            do {
-                try termination.start { try process.run() }
-            } catch {
-                standardOutput.fileHandleForReading.readabilityHandler = nil
-                standardError.fileHandleForReading.readabilityHandler = nil
-                continuation.resume(throwing: ProviderFailure(type: "codex_launch_failed", message: "Could not launch the Codex CLI."))
-            }
-        }
-    }
-
-    private static func stop(_ process: Process) {
+    private static func stop(_ process: Process) async {
         guard process.isRunning else { return }
         let pid = process.processIdentifier
         process.terminate()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+        await Task.detached {
+            for _ in 0..<20 {
+                if !process.isRunning { return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             if process.isRunning, pid > 0 { _ = Darwin.kill(pid, SIGKILL) }
-        }
-    }
-
-    private static func timeoutFailure() -> ProviderFailure {
-        ProviderFailure(type: "codex_timeout", message: "The Codex CLI did not complete within the time limit.")
-    }
-
-    private func redactedCLIError(_ standardError: String) -> String? {
-        guard !standardError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return "Codex CLI error output was redacted."
+            process.waitUntilExit()
+        }.value
     }
 }
 
@@ -440,69 +464,77 @@ struct ParsedCodexResponse: Sendable {
 private struct ProcessOutput: Sendable {
     let status: Int32
     let standardOutput: String
-    let standardError: String
 }
 
-private final class ProcessTermination: @unchecked Sendable {
-    enum State {
-        case pending, completed, cancelled, timedOut
-    }
+/// A single reader owns byte ordering, including split UTF-8 and trailing events.
+/// Keep a private, readable checkpoint of complete lines during generation.
+private struct CodexCapture {
+    let isGeneration: Bool
+    let logURL: URL?
+    var finishedAt: ContinuousClock.Instant?
+    var sawTool = false
+    var text = ""
+    var nonemptyText: String? { text.isEmpty ? nil : text }
+    var pending = Data()
+    var received = 0
 
-    private let lock = NSLock()
-    private var currentState: State = .pending
-
-    var state: State {
-        lock.lock()
-        defer { lock.unlock() }
-        return currentState
-    }
-
-    func start(_ operation: () throws -> Void) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .pending = currentState else { throw CancellationError() }
-        try operation()
-    }
-
-    func complete() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .pending = currentState else { return }
-        currentState = .completed
-    }
-
-    func requestCancellation() -> Bool {
-        request(.cancelled)
-    }
-
-    func requestTimeout() -> Bool {
-        request(.timedOut)
-    }
-
-    private func request(_ state: State) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .pending = currentState else { return false }
-        currentState = state
-        return true
-    }
-}
-
-private final class DataCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
-
-    func append(_ value: Data) {
-        guard !value.isEmpty else { return }
-        lock.lock()
-        data.append(value)
-        lock.unlock()
-    }
-
-    var string: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return String(decoding: data, as: UTF8.self)
+    mutating func drain(_ fd: Int32, final: Bool) throws {
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n == -1 && errno == EINTR { continue }
+            if n == 0 || (n == -1 && errno == EAGAIN) { break }
+            guard n > 0 else {
+                throw ProviderFailure(type: "codex_read_failed", message: "Could not read the CLI output.", rawResponse: nonemptyText)
+            }
+            received += n
+            guard received <= 16 * 1024 * 1024 else {
+                throw ProviderFailure(type: "codex_output_limit", message: "CLI output exceeded 16 MiB.", rawResponse: nonemptyText, status: .outputTruncated)
+            }
+            pending.append(contentsOf: buffer.prefix(n))
+        }
+        guard isGeneration else {
+            if final { text = String(decoding: pending, as: UTF8.self) }
+            return
+        }
+        var batch = Data()
+        while !pending.isEmpty {
+            let newline = pending.firstIndex(of: 10)
+            guard let end = newline ?? (final ? pending.endIndex : nil) else { break }
+            let line = pending[..<end]
+            defer { pending.removeSubrange(..<(newline.map { $0 + 1 } ?? end)) }
+            guard !line.isEmpty else { continue }
+            if let event = try? JSONDecoder().decode(CodexEvent.self, from: line) {
+                if event.type == "turn.completed" { finishedAt = finishedAt ?? .now }
+                if let kind = event.item?.type, ["tool_call", "command_execution", "mcp_tool_call", "web_search", "file_change"].contains(kind) {
+                    sawTool = true
+                }
+                if event.item?.type == "error", event.item?.isHostDisabledNotice != true {
+                    batch.append(contentsOf: #"{"type":"item.completed","item":{"type":"error","message":"redacted"}}"#.utf8)
+                } else if event.type == "error" || event.type == "turn.failed" {
+                    let reason = String(decoding: line, as: UTF8.self).localizedCaseInsensitiveContains("reconnecting") ? "reconnecting" : "redacted"
+                    batch.append(contentsOf: "{\"type\":\"\(event.type)\",\"message\":\"\(reason)\"}".utf8)
+                } else {
+                    batch.append(line)
+                }
+            } else {
+                // Never persist arbitrary stderr-like text masquerading as an event.
+                batch.append(contentsOf: "[invalid CLI event redacted]".utf8)
+            }
+            batch.append(10)
+        }
+        guard !batch.isEmpty else { return }
+        text += String(decoding: batch, as: UTF8.self)
+        if let logURL {
+            do {
+                let log = try FileHandle(forWritingTo: logURL)
+                defer { try? log.close() }
+                try log.seekToEnd()
+                try log.write(contentsOf: batch)
+            } catch {
+                throw ProviderFailure(type: "storage_error", message: "Could not save CLI events.", rawResponse: text, status: .storageError)
+            }
+        }
     }
 }
 
@@ -515,6 +547,12 @@ private struct CodexEvent: Decodable {
 private struct CodexItem: Decodable {
     let type: String
     let text: String?
+    let severity: String?
+    let message: String?
+    var isHostDisabledNotice: Bool {
+        type == "error" && severity == "warning" && text == nil &&
+        message == "Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."
+    }
 }
 
 private struct CodexUsage: Decodable {

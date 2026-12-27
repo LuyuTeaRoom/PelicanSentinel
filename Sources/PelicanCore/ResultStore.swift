@@ -112,7 +112,7 @@ public final class GenerationService {
             return existing
         }
         let configuration = try settings.selectedConfiguration.validated(for: settings.provider)
-        let request = try configuration.request(for: settings.provider)
+        var request = try configuration.request(for: settings.provider)
         var record = ResultRecord(providerId: settings.provider, scheduledAt: scheduledAt, completedAt: nil, generationMode: settings.mode, scheduleInterval: settings.intervalHours, status: .generating)
         applyConfiguration(configuration, provider: settings.provider, to: &record)
         try store.save(record) // Never send a request when its initial record cannot be saved.
@@ -121,6 +121,11 @@ public final class GenerationService {
             try Task.checkCancellation()
             record.executionProfile = await provider.executionProfile(for: request)
             try Task.checkCancellation()
+            if provider is CodexProvider {
+                let path = try local { try store.saveText("", id: record.id, suffix: "response.txt") }
+                record.rawResponsePath = path
+                request.codexEventLogURL = store.url(for: path)
+            }
             try local { try store.save(record); try beforeRequest?() }
             try Task.checkCancellation()
             let response = try await provider.generate(request)

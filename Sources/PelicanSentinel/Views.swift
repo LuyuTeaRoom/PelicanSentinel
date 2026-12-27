@@ -73,7 +73,9 @@ struct SentinelMenu: View {
             }
             HStack {
                 Text(model.l("最近四次请求", "Recent four requests")).font(.system(size: 12, weight: .semibold))
-                Spacer(); Text("\(providerShortTitle) · \(model.l("首次响应", "First responses"))").font(.system(size: 10)).foregroundStyle(.secondary)
+                Spacer()
+                Button(model.l("历史对照…", "Compare history…")) { ComparisonWindow.shared.show(model) }
+                    .controlSize(.small)
             }
             if model.recent.isEmpty {
                 Text(model.l("你的第一条响应会留在这里。\n固定提示词 · 原始 SVG · 本地保留 30 天", "Your first response will stay here.\nFixed prompt · Original SVG · Kept locally for 30 days"))
@@ -199,6 +201,36 @@ struct SentinelMenu: View {
     @Published var apiKey = ""
     @Published var executable = ""
 
+    @Published private(set) var catalog: [CodexModelChoice] = []
+    var listedModels: [String] { catalog.map(\.id) }
+    var selectedEntry: CodexModelChoice? { catalog.first { $0.id == modelID } }
+
+    func selectCodexModel(_ id: String) {
+        modelID = id
+        guard let entry = selectedEntry, !entry.reasoningOptions.isEmpty,
+              !entry.reasoningOptions.contains(reasoning) else { return }
+        // Preserve the nearest supported effort when stepping down from ultra.
+        let order = ProviderID.codex.descriptor.reasoningOptions
+        if let index = order.firstIndex(of: reasoning),
+           let nearest = order[...index].last(where: entry.reasoningOptions.contains) {
+            reasoning = nearest
+        } else {
+            reasoning = entry.defaultReasoning.flatMap { entry.reasoningOptions.contains($0) ? $0 : nil } ?? entry.reasoningOptions[0]
+        }
+    }
+    @Published var catalogUnavailable = false
+
+    func loadModels(executablePath: String) async {
+        catalog = []
+        catalogUnavailable = false
+        let cli = CodexProvider(executableURL: URL(fileURLWithPath: executablePath))
+        let models = try? await cli.modelChoices()
+        guard !Task.isCancelled else { return }
+        catalog = models ?? []
+        selectCodexModel(modelID)
+        catalogUnavailable = listedModels.isEmpty
+    }
+
     var configuration: ProviderConfiguration {
         ProviderConfiguration(
             model: modelID,
@@ -227,9 +259,19 @@ struct SentinelSettings: View {
     @ObservedObject var model: AppModel
     @StateObject private var draft = SettingsDraft()
 
+
+    private var modelChoices: [String] {
+        let saved = model.configuration.model
+        return draft.listedModels.contains(saved) || saved.isEmpty ? draft.listedModels : [saved] + draft.listedModels
+    }
+
     private var language: AppLanguage { model.settings.language }
     private var provider: ProviderID { model.settings.provider }
     private var descriptor: ProviderDescriptor { provider.descriptor }
+    private var reasoningOptions: [String] {
+        guard provider == .codex else { return descriptor.reasoningOptions }
+        return draft.selectedEntry?.reasoningOptions ?? []
+    }
     private var configurationDraftChanged: Bool { draft.configuration != model.configuration }
     private var credentialDraftChanged: Bool { !draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var executableDraftChanged: Bool { provider == .codex && draft.executable != model.settings.codexExecutable }
@@ -276,11 +318,28 @@ struct SentinelSettings: View {
                 }
                 Section(model.l("连接", "Connection")) {
                     Picker(model.l("接口", "Provider"), selection: Binding(get: { model.settings.provider }, set: selectProvider)) { ForEach(ProviderID.allCases) { Text($0.title(in: language)).tag($0) } }.disabled(model.generating)
-                    TextField(model.l("模型 ID", "Model ID"), text: $draft.modelID).disabled(model.generating)
-                    if !descriptor.reasoningOptions.isEmpty {
-                        Picker(model.l("推理", "Reasoning"), selection: $draft.reasoning) { ForEach(descriptor.reasoningOptions, id: \.self) { Text($0).tag($0) } }.disabled(model.generating)
+                    if provider == .codex {
+                        Picker(model.l("模型 ID", "Model ID"), selection: Binding(
+                            get: { draft.modelID.isEmpty ? model.configuration.model : draft.modelID },
+                            set: { draft.selectCodexModel($0) }
+                        )) {
+                            ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+                        }
+                        .disabled(model.generating)
+                        .task(id: model.settings.codexExecutable) {
+                            await draft.loadModels(executablePath: model.settings.codexExecutable)
+                        }
+                        if draft.catalogUnavailable {
+                            Text(model.l("无法读取 GPT 模型列表，当前显示已保存的模型。", "Could not load the GPT model list. Showing the saved model."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     } else {
-                        LabeledContent(model.l("推理", "Reasoning"), value: model.l("接口默认", "Provider default"))
+                        TextField(model.l("模型 ID", "Model ID"), text: $draft.modelID).disabled(model.generating)
+                    }
+                    if !reasoningOptions.isEmpty {
+                        Picker(model.l("推理", "Reasoning"), selection: $draft.reasoning) { ForEach(reasoningOptions, id: \.self) { Text($0).tag($0) } }.disabled(model.generating)
+                    } else {
+                        LabeledContent(model.l("推理", "Reasoning"), value: provider == .codex ? draft.reasoning : model.l("接口默认", "Provider default"))
                     }
                     if !descriptor.usesCLI {
                         TextField(model.l("最大输出 token 数", "Maximum output tokens"), text: $draft.outputLimitText).disabled(model.generating)
@@ -304,7 +363,7 @@ struct SentinelSettings: View {
                         if configurationDraftChanged { Text(model.l("请先保存接口设置，再保存密钥。", "Save connection before saving its key.")).font(.caption).foregroundStyle(.orange) }
                     }
                     HStack {
-                        Spacer(); Button(model.l("保存接口设置", "Save connection")) { saveConfiguration() }.disabled(model.generating || !configurationDraftChanged)
+                        Spacer(); Button(model.l("保存接口设置", "Save connection")) { saveConfiguration() }.disabled(model.generating || !configurationDraftChanged || (provider == .codex && !reasoningOptions.contains(draft.reasoning)))
                     }
                     if hasUnsavedChanges { Label(model.l("接口设置有未保存的更改", "Unsaved connection changes"), systemImage: "pencil").font(.caption).foregroundStyle(.orange) }
                 }
@@ -323,7 +382,7 @@ struct SentinelSettings: View {
                 }
                 if let message = model.message { Text(message).font(.caption).foregroundStyle(.secondary) }
             }.formStyle(.grouped)
-            HStack { Text(model.l("v0.2.3 · 已保存到本地", "v0.2.3 · Saved locally")).font(.caption).foregroundStyle(.secondary); Spacer(); Button(model.generating ? model.l("正在生成…", "Generating…") : model.l("立即生成", "Generate now")) { model.generate() }.buttonStyle(.borderedProminent).tint(accent).disabled(!canGenerate) }.padding(20)
+            HStack { Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—") · " + model.l("已保存到本地", "Saved locally")).font(.caption).foregroundStyle(.secondary); Spacer(); Button(model.generating ? model.l("正在生成…", "Generating…") : model.l("立即生成", "Generate now")) { model.generate() }.buttonStyle(.borderedProminent).tint(accent).disabled(!canGenerate) }.padding(20)
         }.frame(width: 580, height: 730).background(Color(nsColor: .windowBackgroundColor)).onAppear { draft.reset(from: model) }.onChange(of: model.settings.provider) { _ in draft.reset(from: model) }.onChange(of: model.settings.language) { _ in SettingsWindow.shared.updateTitle(model: model) }
     }
 

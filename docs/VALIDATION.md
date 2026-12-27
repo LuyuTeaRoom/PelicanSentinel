@@ -1,6 +1,14 @@
 # 公开版本验证记录
 
-版本：v0.2.3（build 8）。本文件区分源码测试、界面渲染、真实模型请求和 GitHub 托管检查；它们不能互相替代。
+## v0.2.7（build 12）
+
+2026-12-27 在 Apple Silicon Mac 上验证了以下项目。
+
+- 98 项 Swift 测试通过，其中 62 项覆盖核心逻辑，36 项覆盖应用。另有 4 项公开导出测试通过。Release 构建、本地签名校验和无模型界面自检均通过。
+- 回归测试覆盖完整响应后进程滞留、超时前保存事件、工具拦截、启动警告识别、模型切换和历史配对。
+- 单独使用 Codex CLI `0.180.0-alpha.5.1` 请求 `gpt-6.3-astra`，推理设置为 `high`。一次真实请求约用时 351 秒，观察到一轮回复，无工具调用，SVG 通过校验并生成预览。此检查使用已登录账号的模型额度，未在 CI 中运行。该次结果不能推断所有请求的耗时或成功率。
+
+各提交的托管构建结果见 [GitHub Actions](https://github.com/LuyuTeaRoom/PelicanSentinel/actions/workflows/ci.yml)。
 
 ## 可复现检查
 
@@ -16,7 +24,7 @@ python3 -m unittest discover -s Tests/ReleaseTests -v
 
 测试使用隔离目录及协议样例；自检使用固定绘图样例、独立数据和临时 Keychain 条目，不调用真实模型。UI 检查需要 macOS 图形会话。构建脚本提供本地 ad-hoc 签名，不提供 Apple 公证。
 
-## 首发准备状态
+## v0.2.3 首发准备状态（历史记录）
 
 2026-09-18，在新的公开源码目录中完成下列检查，没有复用原开发目录的 `.build/`。环境为 Apple Silicon（arm64）、macOS 27.0、Apple Swift 6.4。
 
@@ -38,7 +46,7 @@ CI 配置使用 `macos-15` 与 Xcode 16.4，固定 checkout action 的提交；�
 
 | 连接 | 已有证据 | 尚未证明 |
 | --- | --- | --- |
-| Codex | 开发阶段曾使用本地 CLI 0.153.4 完成真实请求；请求记录区分 requested/returned model | 不同公开 CLI 版本和其他账号都能使用相同模型或参数 |
+| Codex | v0.2.7 的单次真实生成记录见上文。请求模型和服务返回的模型标识分别记录 | 不同公开 CLI 版本和其他账号都能使用相同模型或参数 |
 | OpenAI / Claude / Gemini | 请求构造、响应解析、拒绝、截断、用量与失败处理的 fixture 测试 | 所有真实服务、账户和模型的生成可用性 |
 | OpenAI 兼容接口 | 协议样例和本地 HTTP 服务检查 | 任意第三方兼容服务的全部扩展 |
 

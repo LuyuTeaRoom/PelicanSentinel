@@ -1,4 +1,4 @@
-# v0.2.3 local recovery and SVG presentation
+# Pelican Sentinel architecture
 
 `selectedRecordID` selects within the current provider/model's recent records. `displayedRecord` uses that explicit selection, including failures, or defaults to the latest successful record. Row selection and the separate file-opening arrow have distinct actions. The large menu image has no file-opening action.
 
@@ -21,6 +21,12 @@ Pelican Sentinel is a native macOS 13+ menu-bar application built as a Swift pac
 `ProviderID` and `ProviderDescriptor` form a fixed catalog of five connections. The catalog owns names, default model IDs, authentication guidance and configuration capabilities. `ProviderConfiguration` stores model, reasoning, output limit and, for compatible services, base URL and token-limit field. `AppSettings` keeps one configuration per provider. Its decoder accepts the previous settings format and keeps its schedule intact.
 
 `ModelProvider` exposes `executionProfile(for:)` and `generate(_:)`. Protocol adapters perform one stateless request. Codex retains its fresh-session CLI isolation and strict first-turn event validation. The CLI command explicitly disables shell execution, browser use, computer use and image generation, in addition to hooks, plugins, apps, memories and multi-agent behavior. OpenAI uses Responses; Claude uses Messages; Gemini uses generateContent; compatible services use Chat Completions. The shared HTTP helper contains transport behavior only. There are no retries, provider fallbacks, quota polling, browser-cookie imports or generation tools.
+
+The Codex adapter reads model and reasoning options from the selected CLI. It retains the fixed user prompt and adds a direct-SVG instruction. It requests a disabled Code Mode host from CLI 0.166 onward and disables subagents explicitly from 0.180 onward. Some versions still advertise tools. Tool events disqualify the result even if an SVG is present. The parser allows a specific host-disabled startup notice and multiple assistant messages within one completed turn.
+
+Codex generation has a 600-second deadline. A nonblocking reader checkpoints complete JSONL lines and redacts diagnostic errors. After completion, the app gives the CLI up to one second to exit, then checks all captured events. Timeout and cancellation do not trigger a resend. HTTP requests retain their 120-second deadline.
+
+The comparison window selects the newest matching successful pair when available. Changes to the CLI version or tool policy change the execution profile and therefore the comparison series.
 
 Reasoning `default` means no API override. CLI output limit is recorded as zero (unavailable), rather than claiming enforcement. Providers return the model identifier supplied by the server when available. CLI version is stored in the execution profile, never substituted for the returned model.
 
