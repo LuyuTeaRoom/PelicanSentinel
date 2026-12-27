@@ -45,6 +45,7 @@ public struct TokenUsage: Codable, Equatable, Sendable {
 }
 public struct GenerationRequest: Sendable {
     public var providerID: ProviderID
+    var codexEventLogURL: URL?
     public var model: String, prompt: String, reasoning: String
     public var outputLimit: Int
     public init(providerID: ProviderID, model: String = Benchmark.model, prompt: String = Benchmark.prompt, reasoning: String = Benchmark.reasoning, outputLimit: Int = Benchmark.outputLimit) { self.providerID = providerID; self.model = model; self.prompt = prompt; self.reasoning = reasoning; self.outputLimit = outputLimit }

@@ -17,7 +17,7 @@
 目标是持续发现模型智能表现的变化。当前版本负责固定任务、生成和留存，由你查看图片判断差异；尚未实现自动评分或变化告警，也不以单项绘图结果代表模型的全部能力。
 
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-333333)
-![Version 0.2.3](https://img.shields.io/badge/version-0.2.3-196b68)
+![Version 0.2.7](https://img.shields.io/badge/version-0.2.7-196b68)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/LuyuTeaRoom/PelicanSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/LuyuTeaRoom/PelicanSentinel/actions/workflows/ci.yml)
 
@@ -25,18 +25,19 @@
 
 <img src="docs/images/menu-history.png" width="400" alt="Pelican Sentinel 菜单：顶部大图、最近四次请求、生成按钮和定时设置">
 
-*使用本机真实历史记录渲染的中文原生界面。最新请求于 2026 年 9 月 22 日 08:40 开始、08:41 完成（UTC+08:00），通过 Codex 请求 `gpt-6-astra`。选中历史行切换大图，右侧箭头打开对应 SVG。*
+*旧版中文界面使用真实历史记录渲染。最新请求于 2026 年 9 月 22 日 08:40 开始、08:41 完成（UTC+08:00），通过 Codex 请求 `gpt-6-astra`。选中历史行切换大图，右侧箭头打开对应 SVG。*
 
 ## 你会得到什么
 
 - **连续的观察记录** — 手动生成，或每隔 1、2、4 小时生成；默认到期先询问。
+- **历史对照** — 并排查看两张成功作品。应用优先选择最近一对配置相同的作品，也可以分别改选日期，查看生成条件有何差异。
 - **保留首次结果** — 固定提示词，记录回复、配置、耗时和已知 token 用量，失败尝试也保留。
 - **五类模型连接** — Codex、OpenAI、Claude、Gemini、OpenAI 兼容 API，各自保存配置。
 - **可带走的图片** — SVG 底部附模型、完成时间和 UTC 偏移，导出到自己选择的文件夹。
 - **本地恢复** — 保存失败可补存，预览失败可重建，不会因此再次请求模型。
 - **中英文界面** — 在同一个应用的设置中切换语言，共用历史、密钥与调度。
 
-每次发送的提示词相同：
+每次使用相同的用户提示词。从 v0.2.7 开始，Codex 连接会另行要求模型直接返回 SVG，禁止调用工具。执行配置会记录这项变化。
 
 ```text
 Generate an SVG of a pelican riding a bicycle
@@ -88,7 +89,7 @@ open "dist/Pelican Sentinel.app"
 | Gemini API | Google AI Studio API key | `generateContent` |
 | OpenAI 兼容 API | 服务密钥；本地可省略 | Chat Completions |
 
-模型 ID 可以修改。代码预填 Codex/OpenAI 的 `gpt-6-astra`、Claude 的 `claude-sonnet-5`、Gemini 的 `gemini-3.8-flash`；兼容接口需要自行填写。**预填名称不代表账号可调用**，应用也不会获取远端模型列表。
+模型 ID 可以修改。代码预填 Codex/OpenAI 的 `gpt-6-astra`、Claude 的 `claude-sonnet-5`、Gemini 的 `gemini-3.8-flash`；兼容接口需要自行填写。**预填名称不代表账号可调用**。选择 Codex 时，应用从指定的 CLI 读取可见的 GPT 模型和各自支持的推理档位。读取失败时仍显示已保存的模型。
 
 官方 API 地址固定。兼容接口的自定义地址要求 HTTPS，仅 `localhost`、`127.0.0.1`、`[::1]` 允许 HTTP；HTTP 重定向被拒绝。兼容服务需支持应用发送的文本 Chat Completions 请求，并非所有协议扩展都适用。
 
@@ -189,9 +190,9 @@ flowchart LR
 
 **这是一项固定绘图任务的观察记录，不是模型能力排名。** 单张图片不能证明模型整体能力升降；不同接口的执行条件也不完全相同。
 
-- 当前为 **v0.2.3 本地 MVP**，仅实现 macOS 应用，没有自动更新流程；最低系统版本之外的兼容性尚未逐一实机验证。
-- Codex 参数依赖 CLI 版本。仓库记录的真实请求验收使用 `0.153.4`；Codex 路线无法强制设置输出 token 上限。
-- CLI/API 默认等待上限为 120 秒。取消或超时不代表远端请求已撤销，仍可能使用额度；后续定时周期属于新的请求。
+- 当前为 **v0.2.7 本地 MVP**，仅实现 macOS 应用，没有自动更新流程；最低系统版本之外的兼容性尚未逐一实机验证。
+- Codex 参数依赖 CLI 版本。仓库记录的真实请求验收使用 `0.180.0-alpha.5.1`；Codex 路线无法强制设置输出 token 上限。
+- Codex 生成最多等待 600 秒，HTTP 接口仍为 120 秒。Codex 边接收边保存事件，拒绝工具调用，校验完整的单轮回复后才接收 SVG。取消或超时不代表远端请求已撤销，仍可能使用额度；后续定时周期属于新的请求。
 - SVG 提取/校验限制为 2,000,000 UTF-8 字节、10,000 个节点和 64 层深度，不支持任意 SVG 内容。PNG 是以 720×480 WebKit 视口生成的预览。
 - 无法安全确定尺寸时，应用会放弃底部标注并导出原图。完成时间按标注时的本机时区格式化，记录中未独立保存生成当时的时区标识。
 

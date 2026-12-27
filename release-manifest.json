@@ -1,6 +1,6 @@
 {
-  "version": "0.2.3",
-  "build": "8",
+  "version": "0.2.7",
+  "build": "12",
   "files": [
     ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/ISSUE_TEMPLATE/feature_request.yml",
@@ -33,6 +33,7 @@
     "Sources/PelicanSentinel/AppIdentity.swift",
     "Sources/PelicanSentinel/AppModel+ScheduleSettings.swift",
     "Sources/PelicanSentinel/AppModel.swift",
+    "Sources/PelicanSentinel/HistoryComparison.swift",
     "Sources/PelicanSentinel/ImageExporter.swift",
     "Sources/PelicanSentinel/KeychainStore.swift",
     "Sources/PelicanSentinel/PelicanApp.swift",
@@ -47,6 +48,7 @@
     "Tests/PelicanAppTests/LanguageStorageTests.swift",
     "Tests/PelicanAppTests/LifecycleTests.swift",
     "Tests/PelicanAppTests/SettingsPersistenceTests.swift",
+    "Tests/PelicanAppTests/SmallReleaseTests.swift",
     "Tests/PelicanCoreTests/ConfigurationTests.swift",
     "Tests/PelicanCoreTests/ExportRetentionTests.swift",
     "Tests/PelicanCoreTests/MultiProviderTests.swift",

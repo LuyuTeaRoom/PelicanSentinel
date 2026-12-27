@@ -148,14 +148,54 @@ struct ProviderTests {
     }
 
     @Test
-    func codexJSONLRejectsToolActivityAndMultipleTurns() {
-        let toolActivity = """
+    func codexJSONLAggregatesMultipleAgentMessagesInSingleTurn() throws {
+        let valid = #"""
+        {"type":"thread.started","thread_id":"thread"}
+        {"type":"turn.started"}
+        {"type":"item.completed","item":{"id":"commentary","type":"agent_message","text":"Here is the requested SVG:"}}
+        {"type":"item.completed","item":{"id":"svg","type":"agent_message","text":"<svg viewBox=\"0 0 1 1\"><path/></svg>"}}
+        {"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":24,"reasoning_output_tokens":5}}
+        """#
+        let parsed = try CodexProvider.parseJSONL(valid)
+
+        #expect(parsed.content == "Here is the requested SVG:\n<svg viewBox=\"0 0 1 1\"><path/></svg>")
+        #expect(parsed.usage == TokenUsage(inputTokens: 12, outputTokens: 24, reasoningTokens: 5, totalTokens: 36))
+    }
+
+    @Test
+    func codexJSONLRejectsNonMessageUnknownAndIncompleteActivity() {
+        let start = """
         {"type":"thread.started"}
         {"type":"turn.started"}
-        {"type":"item.completed","item":{"type":"command_execution"}}
-        {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
         """
-        assertCodexFailure(toolActivity, type: "codex_activity_rejected")
+        let completion = #"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#
+        for item in [
+            #"{"type":"item.completed","item":{"type":"command_execution"}}"#,
+            #"{"type":"item.completed","item":{"type":"file_read","path":"/tmp/file"}}"#,
+            #"{"type":"item.completed","item":{"type":"mcp_call","server":"fixture"}}"#,
+            #"{"type":"item.unknown","item":{"type":"agent_message","text":"unexpected"}}"#
+        ] {
+            assertCodexFailure("\(start)\n\(item)\n\(completion)", type: "codex_activity_rejected")
+        }
+
+        let toolBetweenMessages = """
+        \(start)
+        {"type":"item.completed","item":{"type":"agent_message","text":"preamble"}}
+        {"type":"item.completed","item":{"type":"command_execution"}}
+        {"type":"item.completed","item":{"type":"agent_message","text":"<svg/>"}}
+        \(completion)
+        """
+        assertCodexFailure(toolBetweenMessages, type: "codex_activity_rejected")
+
+        let incomplete = """
+        \(start)
+        {"type":"item.completed","item":{"type":"agent_message","text":"<svg/>"}}
+        """
+        assertCodexFailure(incomplete, type: "codex_event_rejected")
+    }
+
+    @Test
+    func codexJSONLRejectsMultipleTurnsAndContentAfterCompletion() {
         let multipleTurns = """
         {"type":"thread.started"}
         {"type":"turn.started"}
@@ -164,6 +204,29 @@ struct ProviderTests {
         {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
         """
         assertCodexFailure(multipleTurns, type: "codex_activity_rejected")
+
+        let contentAfterCompletion = """
+        {"type":"thread.started"}
+        {"type":"turn.started"}
+        {"type":"item.completed","item":{"type":"agent_message","text":"<svg/>"}}
+        {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+        {"type":"item.completed","item":{"type":"agent_message","text":"late content"}}
+        """
+        assertCodexFailure(contentAfterCompletion, type: "codex_activity_rejected")
+    }
+
+    @Test
+    func codexListsVisibleGPTModelsFromConfiguredCLI() async throws {
+        let script = try makeShellScript(contents: """
+        #!/bin/sh
+        [ "$*" = "debug models" ] || exit 1
+        cat <<'CATALOG'
+        {"models":[{"slug":"gpt-new","visibility":"list"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"internal","visibility":"list"},{"slug":"gpt-new","visibility":"list"},{"slug":"gpt-old","visibility":"list"}]}
+        CATALOG
+        """)
+        defer { try? FileManager.default.removeItem(at: script) }
+        let ids = try await CodexProvider(executableURL: script).listedGPTModels()
+        #expect(ids == ["gpt-new", "gpt-old"])
     }
 
     @Test
@@ -178,8 +241,9 @@ struct ProviderTests {
         printf '%s\\n' "$@" > "\(argumentCapture.path)"
         printf '%s\\n' '{"type":"thread.started"}'
         printf '%s\\n' '{"type":"turn.started"}'
+        printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Here is the requested SVG:"}}'
         printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"<svg/>"}}'
-        printf '%s\\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}'
+        printf '%s\\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2,"reasoning_output_tokens":1}}'
         """)
         defer {
             try? FileManager.default.removeItem(at: script)
@@ -205,7 +269,10 @@ struct ProviderTests {
         #expect(profile.contains("image-generation=disabled"))
         #expect(result.executionProfile == profile)
         #expect(result.returnedModel == nil)
-        #expect(disabledFeatures == ["hooks", "plugins", "apps", "memories", "multi_agent", "shell_tool", "unified_exec", "browser_use", "computer_use", "image_generation"])
+        #expect(result.content == "Here is the requested SVG:\n<svg/>")
+        #expect(result.usage == TokenUsage(inputTokens: 1, outputTokens: 2, reasoningTokens: 1, totalTokens: 3))
+        #expect(disabledFeatures == ["code_mode_host", "hooks", "plugins", "apps", "memories", "multi_agent", "shell_tool", "unified_exec", "browser_use", "computer_use", "image_generation"])
+        #expect(arguments.contains("--no-subagents"))
         #expect(arguments.contains("--strict-config"))
         #expect(arguments.contains("--ignore-user-config"))
         #expect(arguments.contains("--ignore-rules"))
@@ -215,6 +282,8 @@ struct ProviderTests {
         #expect(arguments.contains("--sandbox"))
         #expect(arguments.contains("read-only"))
         #expect(arguments.contains(request.prompt))
+        #expect(arguments.contains { $0.hasPrefix("developer_instructions=") && $0.contains("Do not call any tool") })
+        #expect(profile.contains("tool-policy=direct-svg-v1"))
         #expect(!arguments.contains("--search"))
     }
 
@@ -300,6 +369,103 @@ struct ProviderTests {
             #expect(failure.status == .cancelled)
         }
         #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test
+    func codexOnlyAcceptsTheSpecificHostWarningBeforeTheTurn() throws {
+        let notice = #"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.","severity":"warning"}}"#
+        let events = """
+        {"type":"thread.started"}
+        \(notice)
+        {"type":"turn.started"}
+        {"type":"item.completed","item":{"type":"agent_message","text":"<svg/>"}}
+        {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+        """
+        #expect(try CodexProvider.parseJSONL(events).content == "<svg/>")
+        for replacement in [notice + "\n" + notice, notice.replacingOccurrences(of: "warning", with: "fatal"),
+                            notice.replacingOccurrences(of: "disabled", with: "enabled"),
+                            notice.replacingOccurrences(of: "error", with: "tool_call")] {
+            assertCodexFailure(events.replacingOccurrences(of: notice, with: replacement), type: "codex_activity_rejected")
+        }
+    }
+
+    @Test
+    func codexStreamDistinguishesCompletionTimeoutAndToolUse() async throws {
+        let start = """
+        {"type":"thread.started"}
+        {"type":"turn.started"}
+        """
+        let end = """
+        {"type":"item.completed","item":{"type":"agent_message","text":"<svg/>"}}
+        {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}
+        """
+        let tool = #"{"type":"item.started","item":{"type":"tool_call","tool":"exec"}}"#
+        for (stream, expected) in [
+            (start, "codex_timeout"), ("", "codex_timeout"),
+            ("\(start)\n\(end)", "success"),
+            ("\(start)\n\(tool)", "codex_activity_rejected"),
+            ("\(start)\n\(end)\n\(tool)", "codex_activity_rejected"),
+            ("\(start)\n\(end)\nnot-json", "codex_jsonl_invalid")
+        ] {
+            let script = try makeShellScript(contents: """
+            #!/bin/sh
+            if [ "$1" = "--version" ]; then echo fixture; exit 0; fi
+            echo 'secret-stderr' >&2
+            printf '%s\\n' '\(stream)'
+            exec /bin/sleep 8
+            """)
+            defer { try? FileManager.default.removeItem(at: script) }
+            let provider = CodexProvider(executableURL: script, timeout: 0.8)
+            do {
+                let result = try await provider.generate(GenerationRequest(providerID: .codex))
+                #expect(expected == "success")
+                #expect(result.content == "<svg/>")
+                #expect(result.usage.totalTokens == 3)
+            } catch let error as ProviderFailure {
+                #expect(error.type == expected)
+                if !stream.isEmpty { #expect(error.rawResponse?.contains("thread.started") == true) }
+                #expect(error.rawResponse?.contains("secret-stderr") != true)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func codexEventLogExistsBeforeTimeoutAndSurvivesReadback() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try ResultStore(root: root)
+        let service = GenerationService(store: store)
+        let script = try makeShellScript(contents: """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then echo fixture; exit 0; fi
+        echo '{"type":"thread.started"}'
+        echo '{"type":"turn.started"}'
+        echo '{"type":"error","message":"Reconnecting... secret-placeholder"}'
+        exec /bin/sleep 8
+        """)
+        defer { try? FileManager.default.removeItem(at: script) }
+        let provider = CodexProvider(executableURL: script, timeout: 1.2)
+        let job = Task { try await service.generate(provider: provider, settings: AppSettings()) }
+        var observed = false
+        for _ in 0..<90 {
+            try await Task.sleep(for: .milliseconds(20))
+            if let record = try store.records().first, record.status == .generating,
+               let path = record.rawResponsePath, let url = store.url(for: path),
+               let raw = try? String(contentsOf: url, encoding: .utf8), raw.contains("turn.started") {
+                #expect(!raw.contains("secret-placeholder"))
+                observed = true
+                break
+            }
+        }
+        let result = try await job.value
+        #expect(observed)
+        #expect(result.errorType == "codex_timeout")
+        let path = try #require(try store.records().first?.rawResponsePath)
+        let url = try #require(store.url(for: path))
+        let raw = try String(contentsOf: url, encoding: .utf8)
+        #expect(raw.contains("turn.started"))
+        #expect(!raw.contains("secret-placeholder"))
+        #expect(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o600)
     }
 
     private func assertCodexFailure(_ raw: String, type: String) {

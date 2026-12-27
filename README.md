@@ -17,7 +17,7 @@ The drawing gives you something concrete to inspect: are the pelican and bicycle
 The goal is to notice changes in model intelligence over time. Today, the app schedules, generates, and records results; you inspect the drawings yourself. It does not yet score results or alert on changes, and one drawing task cannot represent a model's overall capabilities.
 
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-333333)
-![Version 0.2.3](https://img.shields.io/badge/version-0.2.3-196b68)
+![Version 0.2.7](https://img.shields.io/badge/version-0.2.7-196b68)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/LuyuTeaRoom/PelicanSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/LuyuTeaRoom/PelicanSentinel/actions/workflows/ci.yml)
 
@@ -25,18 +25,19 @@ The goal is to notice changes in model intelligence over time. Today, the app sc
 
 <img src="docs/images/menu-history-en.png" width="400" alt="Pelican Sentinel menu with a large image, four recent requests, generation button, and schedule controls">
 
-*Native UI rendered from actual local history in English. The latest request started on September 22, 2026 at 08:40 and completed at 08:41 (UTC+08:00), requesting `gpt-6-astra` through Codex. Select a history row to change the large image; use its arrow to open the corresponding SVG.*
+*Earlier English interface rendered from actual local history. The latest request started on September 22, 2026 at 08:40 and completed at 08:41 (UTC+08:00), requesting `gpt-6-astra` through Codex. Select a history row to change the large image; use its arrow to open the corresponding SVG.*
 
 ## What you get
 
 - **A continuous observation history** — generate manually or every 1, 2, or 4 hours. The default mode asks before generating.
+- **Compare history** — view two successful drawings side by side. The app looks for a recent pair with matching settings and flags differences when you change either selection.
 - **First results preserved** — a fixed prompt, responses, settings, elapsed time, available token usage, and failed attempts.
 - **Five connection types** — Codex, OpenAI, Claude, Gemini, and OpenAI-compatible APIs, each with separate settings.
 - **Portable images** — export SVGs with the model, completion time, and UTC offset at the bottom to a folder you choose.
 - **Local recovery** — retry saving or rebuild previews without requesting another model response.
 - **English and Simplified Chinese** — switch in the same app's settings, with shared history, credentials, and scheduling.
 
-Every request uses this prompt:
+Every request uses the same user prompt. Starting in v0.2.7, the Codex adapter also instructs the model to return SVG directly without using tools. This policy is recorded in the execution profile.
 
 ```text
 Generate an SVG of a pelican riding a bicycle
@@ -86,7 +87,7 @@ For ongoing checks, choose an interval and either ask-before-generation or autom
 | Gemini API | Google AI Studio API key | `generateContent` |
 | OpenAI-compatible API | Service key; optional for local services | Chat Completions |
 
-Model IDs are editable. The code prefills `gpt-6-astra` for Codex/OpenAI, `claude-sonnet-5` for Claude, and `gemini-3.8-flash` for Gemini; compatible connections require your own value. **A prefilled name does not guarantee account access.** The app does not fetch remote model lists.
+Model IDs are editable. The code prefills `gpt-6-astra` for Codex/OpenAI, `claude-sonnet-5` for Claude, and `gemini-3.8-flash` for Gemini; compatible connections require your own value. **A prefilled name does not guarantee account access.** For Codex, the app reads visible GPT models and their reasoning options from the configured CLI. If the catalog is unavailable, the saved model stays visible.
 
 Official API endpoints are fixed. Custom compatible endpoints require HTTPS, except HTTP is allowed for `localhost`, `127.0.0.1`, and `[::1]`. HTTP redirects are rejected. A compatible service must support the app's text Chat Completions requests; support for every protocol extension is not implied.
 
@@ -187,9 +188,9 @@ See the [architecture](docs/ARCHITECTURE.md) and [CodexBar integration reference
 
 **This is an observation log for a fixed drawing task, not a model capability ranking.** A single image cannot prove an overall improvement or decline, and execution conditions differ across providers.
 
-- **v0.2.3 is a local macOS MVP.** There is no automatic updater. Compatibility across all supported OS and hardware combinations has not been verified on physical devices.
-- Codex arguments depend on the CLI version. Recorded live-request validation used `0.153.4`; the Codex route cannot enforce an output token limit.
-- CLI/API requests have a default 120-second timeout. Cancellation or timeout does not prove the remote request was cancelled and may still consume quota. Later scheduled observations are new requests.
+- **v0.2.7 is a local macOS MVP.** There is no automatic updater. Compatibility across all supported OS and hardware combinations has not been verified on physical devices.
+- Codex arguments depend on the CLI version. Recorded live-request validation used `0.180.0-alpha.5.1`; the Codex route cannot enforce an output token limit.
+- Codex generation waits up to 600 seconds. HTTP providers retain the 120-second limit. Codex saves partial events as they arrive, rejects tool use and checks the entire first turn before accepting an SVG. Cancellation or timeout does not prove the remote request was cancelled and may still consume quota. Later scheduled observations are new requests.
 - SVG extraction/validation is limited to 2,000,000 UTF-8 bytes, 10,000 nodes, and 64 levels of nesting. Arbitrary SVG content is not supported. PNG previews use a 720×480 WebKit viewport.
 - If dimensions cannot be determined safely, the app exports the original SVG without a footer. Completion time is formatted using the machine's time zone at annotation time; the original generation time zone identifier is not stored separately.
 

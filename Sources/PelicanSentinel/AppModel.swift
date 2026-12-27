@@ -99,6 +99,8 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
         case "unsafe_svg", "svg_too_large", "svg_too_complex": return "SVG 无法安全预览，已保留原始响应。"
         case "missing_api_key": return "请先在设置中保存此接口的 API 密钥。"
         case "codex_not_found", "codex_launch_failed": return "无法启动 Codex CLI，请检查设置中的可执行文件路径。"
+        case "codex_activity_rejected": return "检测到工具调用或额外活动，未计入独立生成结果。"
+        case "codex_timeout_sleep": return "等待超时，期间检测到系统睡眠。不会自动重发。"
         case "request_timeout", "codex_timeout": return "等待请求超时，远端结果未知；不会自动重发。"
         case "network_error": return "网络请求失败，请检查连接。"
         default:
@@ -352,7 +354,7 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
         catch { record.imageExportError = "Could not record image export details: " + error.localizedDescription }
         return record
     }
-    private func sourceSVG(for record: ResultRecord) throws -> String {
+    func sourceSVG(for record: ResultRecord) throws -> String {
         guard let path = record.svgPath, let url = store.url(for: path) else { throw CocoaError(.fileReadNoSuchFile) }
         let source = try String(contentsOf: url, encoding: .utf8)
         try SVGValidator.validate(source)

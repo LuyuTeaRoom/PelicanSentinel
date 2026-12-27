@@ -12,6 +12,8 @@ import PelicanCore
         if let i = args.firstIndex(of: "--render-data"), args.indices.contains(i+1) {
             let model = try AppModel(root: URL(fileURLWithPath: args[i+1]), testing: true)
             await model.refreshHistoryPresentation()
+            let comparison = HistoryComparison(model.records)
+            try await snapshot(HistoryComparisonView(model: model, comparison: comparison), size: NSSize(width: 920, height: 470), to: output.appendingPathComponent("history-comparison.png"))
             for record in model.recent {
                 model.selectRecord(record)
                 try await snapshot(SentinelMenu(model: model), size: NSSize(width: 400, height: 810), to: output.appendingPathComponent("selected-\(record.id.uuidString).png"))
